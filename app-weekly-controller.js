@@ -114,12 +114,16 @@
     const teacher=document.getElementById("wkTeacher");if(teacher){teacher.value=linkedTeacherName();teacher.readOnly=true;teacher.setAttribute("aria-readonly","true")}
     if(!section||!subject||!w){clearPlanFields();return}
     let x={plan:null,rows:[]};try{x=planRowsFor(section,subject)||x}catch(e){console.error("Year Plan lookup",e)}
+    // A monthly micro schedule supersedes annual rows only for its exact mapped week.
+    const grade=Number(sectionMeta(section)?.grade||0);
+    const micro=(data.plans||[]).filter(p=>p.enabled!==false&&/micro[ _-]*(?:plan|schedule)/i.test(p.fileName||"")&&p.assignedSections?.includes(section)&&planHasSubject(p,subject)).map(p=>({plan:p,rows:(p.weeks||[]).filter(r=>(r.grade==null||Number(r.grade)===grade)&&same(canonicalSubject(r.subject||p.subject),subject)&&overlaps(r.startDate,r.endDate||r.startDate,w.start,w.end)&&clean(r.topic))})).filter(p=>p.rows.length).sort((a,b)=>String(b.plan.uploadedAt||"").localeCompare(String(a.plan.uploadedAt||"")));
+    if(micro.length)x=micro[0];
     const agg=aggregateWeek(x.rows||[],w.start,w.end);
     const start=document.getElementById("wkStart"),end=document.getElementById("wkEnd"),days=document.getElementById("wkDays"),periods=document.getElementById("wkPlannedPeriods"),planned=document.getElementById("wkPlanned");
     if(start)start.value=w.start;if(end)end.value=w.end;if(days)days.value=agg.workingDays??"";if(periods)periods.value=agg.plannedPeriods??"";if(planned)planned.value=agg.topic||"";
     const sel=document.getElementById("wkWeek");if(sel)sel.dataset.weekNo=String(w.weekNo);
     try{if(typeof lockYearPlanField==="function"){lockYearPlanField("wkTeacher");lockYearPlanField("wkDays");lockYearPlanField("wkPlannedPeriods",agg.plannedPeriods==null);lockYearPlanField("wkPlanned")};if(typeof simplifyWeeklyLayout==="function")simplifyWeeklyLayout()}catch(e){}
-    if(x.plan&&agg.topic)setSourceNote(`Auto-filled from Year Plan: ${x.plan.fileName}${agg.plannedPeriods==null?" · Planned Periods not provided in source file":""}`);
+    if(x.plan&&agg.topic)setSourceNote(`Auto-filled from ${micro.length?"Monthly Micro Plan":"Year Plan"}: ${x.plan.fileName}${agg.plannedPeriods==null?" · Planned Periods not provided in source file":""}`);
     else if(x.plan)setSourceNote(`Published Year Plan found. Checking the original source for ${w.label}…`);
     else setSourceNote("No published Year Plan is mapped to this grade/section and subject.",true);
     try{if(typeof autoLag==="function")autoLag()}catch(e){}
