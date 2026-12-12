@@ -126,7 +126,7 @@
     }
   }
 
-  function clearPlanFields(){for(const id of ["wkDays","wkPlannedPeriods","wkPlanned","wkStart","wkEnd"]){const el=document.getElementById(id);if(el)el.value=""}}
+  function clearPlanFields(){document.getElementById("weeklyMonthlyPdfs")?.remove();for(const id of ["wkDays","wkPlannedPeriods","wkPlanned","wkStart","wkEnd"]){const el=document.getElementById(id);if(el)el.value=""}}
   function clearManualFields(){
     try{if(typeof WEEKLY_EDIT_ID!=="undefined"&&WEEKLY_EDIT_ID)return;if(typeof WEEKLY_EDIT_REENTRY!=="undefined"&&WEEKLY_EDIT_REENTRY)return}catch(e){}
     for(const id of ["wkTakenPeriods","wkLagPeriods","wkActual","wkReason"]){const el=document.getElementById(id);if(el)el.value=""}
@@ -138,6 +138,10 @@
     const preferred=preserveSelection?selectedStart():currentWeek().start;renderWeeks(preferred||currentWeek().start);const w=selectedCalendarWeek();
     const teacher=document.getElementById("wkTeacher");if(teacher){teacher.value=linkedTeacherName();teacher.readOnly=true;teacher.setAttribute("aria-readonly","true")}
     if(!section||!subject||!w){clearPlanFields();return}
+    document.getElementById("weeklyMonthlyPdfs")?.remove();
+    const holder=document.createElement("div");holder.id="weeklyMonthlyPdfs";
+    const anchor=document.getElementById("yearPlanSourceNote")||document.getElementById("wkPlanned");
+    if(anchor){anchor.after(holder);monthlySourceLinks(holder,section,subject,w)}
     const x=resolveWeeklyPlan(section,subject,w);
     const agg=aggregateWeek(x.rows,w.start,w.end);
     if(x.monthly&&x.rows.length>1){
@@ -183,3 +187,73 @@
   const priorInit=init;
   init=function(){const out=priorInit();bind();renderWeeks(currentWeek().start);setTimeout(()=>{bind();prepareOwnWeeklyEntry()},0);return out};
 })();
+
+// Keep the full source available independently of the week selected for entry.
+function isMonthlySource(p){
+  return /micro[ _-]*(?:plan|schedule)/i.test(p.fileName||"") || /^Monthly Micro Plan:/i.test(p.preview||"");
+}
+function monthlySourceLinks(container,section,subject,week){
+  if(!container)return;
+  const plans=visiblePlans().filter(p=>p.enabled!==false&&isMonthlySource(p)&&p.assignedSections?.includes(section)&&planHasSubject(p,subject));
+  if(!plans.length)return;
+  const box=document.createElement("div");
+  box.style.cssText="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;width:100%;font-size:14px";
+  const label=document.createElement("strong");
+  label.textContent="Monthly PDFs · "+section+" · "+subject;
+  label.style.flexBasis="100%";box.append(label);
+  const entries=plans.map(p=>{
+    const starts=(p.weeks||[]).map(r=>r.startDate).filter(Boolean).sort();
+    const month=starts[0]?.slice(0,7);
+    return {p,month,selected:week&&(p.weeks||[]).some(r=>r.startDate<=week.end&&(r.endDate||r.startDate)>=week.start)};
+  }).sort((a,b)=>Number(!!b.selected)-Number(!!a.selected)||String(b.month).localeCompare(String(a.month)));
+  for(const {p,month,selected} of entries){
+    const title=month?new Date(month+"-01T12:00:00Z").toLocaleDateString("en-IN",{month:"long",year:"numeric"}):p.fileName;
+    const button=document.createElement("button");
+    button.type="button";button.className=selected?"primary":"secondary";
+    button.style.cssText="min-height:44px;white-space:normal;max-width:100%;padding:10px 14px";
+    button.textContent=title+(p.storagePath?" · Open full PDF":" · Open from ZIP or PDF");
+    button.disabled=false;button.title=p.fileName;
+    button.onclick=async()=>{
+      const target=p.storagePath?window.open("about:blank","_blank"):null;
+      if(target)target.opener=null;
+      try{
+        const result=p.storagePath?await remoteCall("yearplan_url",{id:p.id}):await selectMonthlyOriginal(p);
+        const pdf=new URL(result.url);
+        if(p.storagePath?pdf.protocol!=="https:":pdf.protocol!=="blob:")throw Error("Invalid PDF link");
+        const pages={"1311ce9405663ee71956dedee91389752abd3500b35dd7a49472b2fd01de8f13":{"9":1,"8":3,"7":5,"6":7},"871724081efb29e3eabdb420b0a09ec55f68df96db7445db217cc4444ea34878":{"6":1,"7":4,"8":7,"9":10},"b56fbe0aae878c114108cdecabf8c9181a0982d84a02135245de2c121300412c":{"9":1,"8":3}};
+        const page=pages[String(p.preview||"").split("SHA256 ").pop()]?.[sectionMeta(section).grade];
+        if(page)pdf.hash="page="+page;
+        if(target)target.location.replace(pdf.href);
+        else if(!p.storagePath){
+          const link=document.createElement("a");link.href=pdf.href;link.target="_blank";link.rel="noopener";link.textContent="Open full PDF · "+title;
+          link.style.cssText="display:inline-block;padding:12px;color:#174a83;font-weight:700";
+          button.replaceWith(link);link.click();
+        }else location.assign(pdf.href);
+      }catch(e){target?.close();if(e.name==="AbortError")return;alert("Could not open the original PDF. "+e.message)}
+    };
+    box.append(button);
+  }
+  container.append(box);
+}
+
+function selectMonthlyOriginal(plan){
+  return new Promise((resolve,reject)=>{
+    const picker=document.createElement("input");picker.type="file";picker.accept=".zip,.pdf";
+    picker.oncancel=()=>reject(new DOMException("Cancelled","AbortError"));
+    picker.onchange=async()=>{
+      try{
+        const key=String(plan.preview||"").match(/SHA256 ([a-f0-9]{64})$/)?.[1];
+        if(!key)throw Error("This schedule needs its original file attached by the school.");
+        const files=await expandMicroFiles(Array.from(picker.files));
+        for(const f of files){
+          const digest=await crypto.subtle.digest("SHA-256",await f.arrayBuffer());
+          if(Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("")!==key)continue;
+          const url=URL.createObjectURL(new Blob([f],{type:"application/pdf"}));
+          resolve({url});return;
+        }
+        throw Error("No matching document in that file. Select the original monthly ZIP or PDF for "+plan.fileName);
+      }catch(e){reject(e)}
+    };
+    picker.click();
+  });
+}
