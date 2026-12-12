@@ -117,7 +117,7 @@ function microPathSubject(file){
   if(/(?:^|\/)Biology(?:\/|$)|\bBiology\b/i.test(p))return "Biology";
   if(/(?:^|\/)Social(?:\/|$)|\bSocial\b/i.test(p))return "Social";
   if(/(?:^|\/)English(?:\/|$)|\bEnglish\b/i.test(p))return "English";
-  if(/(?:^|\/)Hindi(?:\/|$)|\bHindi\b/i.test(p))return /\bTL\b|third.language/i.test(p)?"TL Hindi":"SL Hindi";
+  if(/(?:^|\/)Hindi(?:\/|$)|\bHindi\b/i.test(p))return /\bTL\b|third.language/i.test(file.name)?"TL Hindi":/\bSL\b|second.language/i.test(file.name)?"SL Hindi":"";
   if(/\bTelugu\b/i.test(p)&&/\b(?:TG|Telangana)\b/i.test(p)&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name))return /\bTL\b|third.language/i.test(p)?"TL Telugu":/\bSL\b|second.language/i.test(p)?"SL Telugu":"";
   return "";
 }
@@ -159,9 +159,10 @@ async function parseMonthlyPeriodTable(file){
   return {file,pages:pdf.numPages,text:allText.join("\n"),grades:[grade],subjects:[subject],rows:groups,captureIncomplete:false};
 }
 function microMappings(d){
-  const name=d.file.name,head=String(d.text||"").slice(0,1600),label=name+" "+head;
+  const name=d.file.name,head=String(d.text||"").slice(0,1600),label=name+" "+head,path=String(d.file.microArchivePath||name);
   const codes=[...new Set([...label.matchAll(/\b([CL])\s*([2-5])\b/gi)].map(m=>m[1].toUpperCase()+m[2]))];
   const programs=[...new Set([...(/\bC\s*[- ]?Batch\b/i.test(label)||codes.some(c=>c[0]==="C")?["C Batch"]:[]),...(/\bLead\b/i.test(label)||codes.some(c=>c[0]==="L")?["Lead"]:[]),...(/\bTechno\b/i.test(label)?["Techno"]:[])])];
+  if(!programs.length&&/\bLEAD\b/i.test(path))programs.push("Lead");
   const codeGrades=codes.map(c=>11-Number(c[1]));
   const grades=[...new Set([...codeGrades,...(d.grades||[])])];
   const subjects=[...new Set((d.rows||[]).map(r=>canonicalSubject(r.subject||"")).filter(s=>REMOTE.subjectIdByName.has(s)))];
@@ -175,7 +176,7 @@ function microRender(){
   const list=document.getElementById("microList");
   for(const item of microBatch){
     const el=document.createElement("details");el.style.cssText="padding:10px;border-bottom:1px solid #dce4ef";
-    const h=document.createElement("summary");h.textContent=item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
+    const h=document.createElement("summary");h.textContent=(item.map?.subjects?.join(" / ")||microPathSubject(item.file)||"Unclassified")+" · "+item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
     if(item.d&&!item.error){
       const m=item.map,p=document.createElement("p");p.textContent="Classes: "+m.grades.join(", ")+" | Subjects: "+m.subjects.join(", ")+" | Sections: "+m.sections.join(", ")+" | Rows: "+item.d.rows.length;el.append(p);
       const preview=document.createElement("pre");preview.style.cssText="white-space:pre-wrap;font:inherit;max-height:300px;overflow:auto";preview.textContent=item.d.rows.map(r=>[r.startDate,r.endDate,r.grade,r.subject,r.workingDays??"days not stated",r.plannedPeriods??"periods not stated",r.topic].join(" | ")).join("\n");el.append(preview);
@@ -195,6 +196,10 @@ async function microStart(files){
       box.textContent="Reading "+microBatch.length+" / "+expanded.length+": "+file.name;
       try{
         if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
+        const path=String(file.microArchivePath||file.name);
+        if(/(?:^|\/)AP Telugu(?:\/|$)|\bAP CBSE TELUGU\b/i.test(path)&&!/\bTG Telugu\b/i.test(path)){item.status="Not applicable — AP Telugu";continue}
+        if(/\bTechno\b/i.test(file.name)&&/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX)\b/i.test(file.name)){item.status="Not applicable — Techno VI/VII";continue}
+        if(/\bSanskrit\b/i.test(file.name)&&!(data.setup.handlingMappings||[]).some(m=>m.activeForSyllabus!==false&&/Sanskrit/i.test(m.subject))){item.status="Not applicable — Sanskrit not mapped";continue}
         if(!/micro[\s_-]*(?:plan|schedule)/i.test(file.name))throw new Error("Not identified as a monthly micro schedule.");
         const d=await parseMonthlyPeriodTable(file)||await smartParse(file),m=microMappings(d);item.d=d;item.map=m;
         const rows=d.rows||[],months=[...new Set(rows.map(r=>String(r.startDate||"").slice(0,7)))];
@@ -214,13 +219,14 @@ async function microPublishApproved(){
     for(const item of microBatch.filter(x=>x.valid&&x.approved&&x.status!=="Published")){
       const d=item.d,m=item.map,progress=document.getElementById("microProgress");progress.textContent="Publishing "+d.file.name;
       try{
-        if(data.plans.some(p=>p.fileName===d.file.name)){item.status="Skipped — same filename already exists";continue}
+        const storedName=m.subjects.join(" + ")+" — "+d.file.name;
+        if(data.plans.some(p=>p.fileName===storedName)){item.status="Skipped — same subject and filename already exists";continue}
         const weeks=d.rows.map((r,i)=>({week_no:calendarWeekForDate(r.startDate).weekNo,week_label:dateRangeLabel(r.startDate,r.endDate),start_date:r.startDate,end_date:r.endDate||r.startDate,working_days:r.workingDays,planned_periods:r.plannedPeriods,topic:r.topic,grade:r.grade,subject_id:REMOTE.subjectIdByName.get(canonicalSubject(r.subject))}));
         const subject_ids=m.subjects.map(s=>REMOTE.subjectIdByName.get(s)),section_ids=m.sections.map(s=>REMOTE.sectionIdByName.get(s));
         if([...subject_ids,...section_ids].some(x=>!x))throw Error("Mapping no longer exists");
-        await smartApi({action:"save",file_name:d.file.name,file_type:"application/pdf",file_size:d.file.size,file_base64:await fileToBase64(d.file),department:[...new Set(m.subjects.map(departmentForSubject))].join(" / "),subject_ids,section_ids,weeks,parse_status:"parsed",parse_message:"Monthly Micro Plan: reviewed batch import"});
+        await smartApi({action:"save",file_name:storedName,file_type:"application/pdf",file_size:d.file.size,file_base64:await fileToBase64(d.file),department:[...new Set(m.subjects.map(departmentForSubject))].join(" / "),subject_ids,section_ids,weeks,parse_status:"parsed",parse_message:"Monthly Micro Plan: reviewed batch import"});
         await reloadRemote();
-        if(!data.plans.some(p=>p.fileName===d.file.name&&p.storagePath&&(p.weeks||[]).length>=weeks.length))throw Error("Save not verified; inspect published plans before retry");
+        if(!data.plans.some(p=>p.fileName===storedName&&p.storagePath&&(p.weeks||[]).length>=weeks.length))throw Error("Save not verified; inspect published plans before retry");
         item.status="Published";item.approved=false;
       }catch(e){item.status="Check save: "+String(e.message||e);item.approved=false}
     }
