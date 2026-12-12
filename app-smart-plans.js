@@ -409,7 +409,15 @@ async function smartPublish(){
 }
 
 renderPlans=function(){
-  const target=document.getElementById("planCards");if(!target)return;const q=(document.getElementById("planSearch")?.value||"").toLowerCase();const rows=visiblePlans().filter(p=>[p.fileName,p.department,planSubjects(p).join(" "),p.assignedSections.join(" ")].join(" ").toLowerCase().includes(q));target.innerHTML=rows.length?rows.map(p=>`<article class="plan-card ${p.enabled===false?"disabled":""}"><div><strong>${esc(p.fileName)}</strong><div class="sub">${esc(planSubjects(p).join(" · "))} · ${esc(p.department||"")}</div><div class="plan-meta"><span class="chip">${esc(p.assignedSections.join(", "))}</span><span class="chip">${(p.weeks||[]).length} dated rows</span><span class="chip ${p.storagePath?"":"recovered-chip"}">${p.storagePath?"File stored":"Recovered schedule"}</span><span class="chip">${p.enabled===false?"Disabled":"Active"}</span></div></div><div class="plan-actions">${p.storagePath?`<button onclick="viewPlan('${p.id}')">Open</button><button onclick="downloadPlan('${p.id}')">Download</button>`:""}${isAdmin()?`<button onclick="editPlan('${p.id}')">Edit</button><button onclick="togglePlan('${p.id}')">${p.enabled===false?"Enable":"Disable"}</button><button class="danger" onclick="deletePlan('${p.id}')">Delete</button>`:""}</div></article>`).join(""):'<div class="bulk-message">No Year Plans available.</div>'
+  const target=document.getElementById("planCards");if(!target)return;const q=(document.getElementById("planSearch")?.value||"").toLowerCase();const rows=visiblePlans().filter(p=>[p.fileName,p.department,planSubjects(p).join(" "),p.assignedSections.join(" ")].join(" ").toLowerCase().includes(q));target.innerHTML=rows.length?rows.map(p=>`<article class="plan-card ${p.enabled===false?"disabled":""}"><div><strong>${esc(p.fileName)}</strong><div class="sub">${esc(planSubjects(p).join(" · "))} · ${esc(p.department||"")}</div><div class="plan-meta"><span class="chip">${esc(p.assignedSections.join(", "))}</span><span class="chip">${(p.weeks||[]).length} dated rows</span><span class="chip ${p.storagePath?"":"recovered-chip"}">${p.storagePath?"File stored":"Recovered schedule"}</span><span class="chip">${p.enabled===false?"Disabled":"Active"}</span></div></div><div class="plan-actions">${p.storagePath?`<button onclick="viewPlan('${p.id}')">Open</button><button onclick="downloadPlan('${p.id}')">Download</button>`:""}${isAdmin()?`<button onclick="editPlan('${p.id}')">Edit</button><button onclick="togglePlan('${p.id}')">${p.enabled===false?"Enable":"Disable"}</button><button class="danger" onclick="deletePlan('${p.id}')">Delete</button>`:""}</div></article>`).join(""):'<div class="bulk-message">No Year Plans available.</div>';
+  if(typeof monthlySourceLinks==="function"){
+    Array.from(target.querySelectorAll("article.plan-card")).forEach((card,index)=>{
+      const p=rows[index];
+      if(!p||p.enabled===false||p.storagePath||!isMonthlySource(p)||!p.assignedSections?.length)return;
+      const host=card.querySelector(".plan-actions");
+      if(host)monthlySourceLinks(host,p.assignedSections[0],p.subject,null,p.id);
+    });
+  }
 };
 
 applyWeekDates=function(){fillWeeklyFromPlan()};
