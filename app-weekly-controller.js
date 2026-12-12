@@ -192,15 +192,15 @@
 function isMonthlySource(p){
   return /micro[ _-]*(?:plan|schedule)/i.test(p.fileName||"") || /^Monthly Micro Plan:/i.test(p.preview||"");
 }
-function monthlySourceLinks(container,section,subject,week){
+function monthlySourceLinks(container,section,subject,week,onlyId){
   if(!container)return;
-  const plans=visiblePlans().filter(p=>p.enabled!==false&&isMonthlySource(p)&&p.assignedSections?.includes(section)&&planHasSubject(p,subject));
+  const plans=visiblePlans().filter(p=>(!onlyId||onlyId===p.id)&&p.enabled!==false&&isMonthlySource(p)&&p.assignedSections?.includes(section)&&planHasSubject(p,subject));
   if(!plans.length)return;
   const box=document.createElement("div");
   box.style.cssText="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;width:100%;font-size:14px";
   const label=document.createElement("strong");
   label.textContent="Monthly PDFs · "+section+" · "+subject;
-  label.style.flexBasis="100%";box.append(label);
+  label.style.flexBasis="100%";if(!onlyId)box.append(label);
   const entries=plans.map(p=>{
     const starts=(p.weeks||[]).map(r=>r.startDate).filter(Boolean).sort();
     const month=starts[0]?.slice(0,7);
