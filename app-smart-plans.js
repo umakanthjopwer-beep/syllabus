@@ -184,7 +184,12 @@ function microRender(){
   document.getElementById("microProgress").textContent=Object.entries(counts).map(([k,v])=>k+": "+v).join(" · ");
   for(const item of microBatch){
     const el=document.createElement("details");el.style.cssText="padding:10px;border-bottom:1px solid #dce4ef";
-    const h=document.createElement("summary");h.textContent=(item.map?.subjects?.join(" / ")||microPathSubject(item.file)||"Unclassified")+" · "+item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
+    const h=document.createElement("summary");h.textContent=(item.pageInfo?.length?item.pageInfo.join(" | ")+" — ":"")+(item.map?.subjects?.join(" / ")||microPathSubject(item.file)||"Unclassified")+" · "+item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
+    if(item.pageInfo?.length>1){
+      const details=document.createElement("ul");
+      for(const caption of item.pageInfo){const li=document.createElement("li");li.textContent=caption;details.append(li)}
+      el.append(details);
+    }
     if(item.d&&!item.error){
       const m=item.map,p=document.createElement("p");p.textContent="Classes: "+m.grades.join(", ")+" | Subjects: "+m.subjects.join(", ")+" | Sections: "+m.sections.join(", ")+" | Rows: "+item.d.rows.length;el.append(p);
       const preview=document.createElement("pre");preview.style.cssText="white-space:pre-wrap;font:inherit;max-height:300px;overflow:auto";preview.textContent=item.d.rows.map(r=>[r.startDate,r.endDate,r.grade,r.subject,r.workingDays??"days not stated",r.plannedPeriods??"periods not stated",r.topic].join(" | ")).join("\n");el.append(preview);
@@ -194,6 +199,78 @@ function microRender(){
   }
   document.getElementById("microPublish").onclick=microPublishApproved;
 }
+async function monthlyPageGroups(file){
+  const lib=await loadPdfJs(), pdf=await lib.getDocument({data:await file.arrayBuffer()}).promise;
+  const groups=[];let active,unassigned=false;
+  try{
+    for(let page=1;page<=pdf.numPages;page++){
+      const pg=await pdf.getPage(page),tc=await pg.getTextContent();
+      const lines=new Map();
+      for(const t of tc.items){
+        if(!t.str?.trim())continue;
+        const y=Math.round(t.transform[5]);
+        if(!lines.has(y))lines.set(y,[]);
+        lines.get(y).push(t);
+      }
+      const text=[...lines].sort(([a],[b])=>b-a).map(([,ts])=>ts.sort((a,b)=>a.transform[4]-b.transform[4]).map(t=>t.str).join(" ")).join("\n").replace(/[ \t\u00a0]+/g," ");
+      const codes=new Set();
+      for(const line of text.split("\n")){
+        if(!/CBSE|Class|Micro\s*Schedule|Techno|C\s*Batch|LEAD/i.test(line)&&!/^([CL]\s*[2-5]|VIII|VII|VI|IX)$/i.test(line.trim()))continue;
+        if(/Exam Dates|Objective Test|Holidays:|Period\s*[-\d]/i.test(line))continue;
+        for(const m of line.matchAll(/\b([CL]\s*[-–]?\s*[2-5]|VIII|VII|VI|IX)\b/gi)){
+          const code=m[1].replace(/[\s–-]/g,"").toUpperCase();
+          if(/^[CL]/.test(code)||/Techno/i.test(text+" "+file.name))codes.add(code);
+        }
+      }
+      if(codes.size>1&&[...codes].some(c=>/^[CL]/.test(c)))for(const c of codes)if(!/^[CL]/.test(c))codes.delete(c);
+      if(codes.size>1)throw Error("Multiple class headings on page "+page+" — review before assigning");
+      const code=[...codes][0];
+      if(code&&code!==active?.code){
+        active={code,first:page,last:page,pages:[],grade:/^[CL]/.test(code)?11-Number(code[1]):({VI:6,VII:7,VIII:8,IX:9})[code],text:""};
+        groups.push(active);
+      }
+      if(active){active.pages.push(tc.items.filter(t=>t.str?.trim()).map(t=>({s:t.str.trim(),x:t.transform[4],y:t.transform[5]})));active.last=page;active.text+="\n"+text}
+      else if(/period\s*[-–\u00ad]?\s*\d/i.test(text))unassigned=true;
+    }
+    if(groups.length&&unassigned)throw Error("Period rows precede the first class heading. Check the opening pages.");
+    return groups;
+  }finally{await pdf.destroy?.()}
+}
+function pageCaption(g){return g.code+" · "+(g.first===g.last?"page "+g.first:"pages "+g.first+"–"+g.last)}
+
+function groupedPeriods(g,subject){
+  if(!subject||/track\s*[-–\u00ad]?\s*[AB]\b/i.test(g.text))return [];
+  const weeks=[],labels=[];let current,prev=0;
+  for(const items of g.pages){
+    const anchors=items.filter(t=>/^period\s*[-–\u00ad:]?\s*\d+$/i.test(t.s));
+    if(!anchors.length)continue;
+    const left=anchors[0].x;
+    labels.push(...items.filter(t=>t.x<left-12&&!/^\d+$/.test(t.s)).sort((a,b)=>b.y-a.y).map(t=>t.s));
+    anchors.sort((a,b)=>b.y-a.y);
+    for(const [i,t] of anchors.entries()){
+      const n=Number(t.s.match(/\d+/)[0]);
+      if(n===1){current=[];weeks.push(current);prev=0}
+      if(!current||n!==prev+1)return [];
+      prev=n;
+      const hi=i?(anchors[i-1].y+t.y)/2:t.y+32;
+      const lo=i+1<anchors.length?(anchors[i+1].y+t.y)/2:t.y-28;
+      const bounds=items.some(v=>/^SUBJECT$/i.test(v.s))||left>195;
+      const source=bounds?items:items.slice(items.indexOf(t)+1,anchors[i+1]?items.indexOf(anchors[i+1]):undefined);
+      const words=source.filter(u=>u.x>left+30&&(!bounds||(u.y<=hi&&u.y>lo))&&!/WEEKLY ONE|Holidays:|Exam Dates:|^NOTE\s*:|Micro Schedule|IIT Objective Test|^TOPIC$|TASK\/STUDENT/i.test(u.s)).sort((a,b)=>Math.abs(a.y-b.y)<2?a.x-b.x:b.y-a.y).map(u=>u.s);
+      if(words.length&&bounds&&words.join(" ").length<12&&!items.some(v=>v.x>left+30&&Math.abs(v.y-t.y)<7))words.length=0;
+      current.push({n,words});
+    }
+  }
+  const dates=[...labels.join(" ").replace(/\s+/g,"").matchAll(/(\d{2})[./-](\d{2})[./-](20\d\d)(?:to(\d{2})[./-](\d{2})[./-](20\d\d))?\((\d)DAYS?\)/gi)];
+  for(let i=dates.length-1;i>0;i--)if(dates[i-1][0].endsWith(dates[i][0]))dates.splice(i,1);
+  if(!weeks.length||dates.length!==weeks.length)return [];
+  return weeks.map((entries,i)=>{
+    const [,d,m,y,b,n,z,days]=dates[i],startDate=y+"-"+m+"-"+d;
+    const periods=entries.filter(e=>e.words.length);
+    return {subject,grade:g.grade,startDate,endDate:b?z+"-"+n+"-"+b:startDate,workingDays:Number(days),plannedPeriods:periods.length,topic:periods.map(e=>"Period "+e.n+": "+e.words.join(" ")).join(" | ")};
+  });
+}
+
 async function findRecoveredMicro(file){
   if(!globalThis.crypto?.subtle)return null;
   const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
@@ -202,7 +279,7 @@ async function findRecoveredMicro(file){
   const original=key==="c3ff4c552bbd98671e467c697842baf4ccf0b41fe99af7374aaa7e9a8d2c3a80";
   const annual=key==="1ec1a0a271b0707058781a39e8c4dedbabe23d19b1b8ebb2870e28e2f8ead470";
   if(key==="9f3d6ed56022dd4e619c2f68029d56dc9ac18c029e39b50f73130e3ca8ce7851")
-    return {status:"Needs correction — L2 filename conflicts with L5 heading. Use the mapped Year Plan pending confirmation."};
+    return {status:"Needs correction — L2 filename conflicts with L5 on page 1. Pages 2–4 have no new class heading. Use the mapped Year Plan pending confirmation."};
   const matches=(data.plans||[]).filter(p=>String(p.preview||"").endsWith("SHA256 "+key)||
     (original&&p.size===file.size&&p.fileName===file.name&&p.subject==="SL Hindi")||
     (annual&&p.fileName==="CBSE Techno chemistry VIII Year Plans 2026 - 27 TG.pdf"&&p.assignedSections?.includes("8D")));
@@ -222,27 +299,56 @@ async function microStart(files){
     const expanded=await expandMicroFiles(files);microBatch=[];
     for(const file of expanded){
       const item={file,status:"Review required",approved:false};microBatch.push(item);
-      box.textContent="Reading "+microBatch.length+" / "+expanded.length+": "+file.name;
+      box.textContent="Reading "+(expanded.indexOf(file)+1)+" / "+expanded.length+": "+file.name;
       try{
         if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
         const sourcePath=String(file.microArchivePath||file.name);
-        if(/\byear\s*plans?\b/i.test(file.name)){item.status="Not applicable — Year Plan in monthly archive";continue}
-        if(/^AP\s+Telugu\s+CBSE/i.test(file.name)){item.status="Not applicable — AP Telugu";continue}
-        if(/\b(?:L2|C2|IX)\b/i.test(file.name)&&/\bTL\b/i.test(file.name)){item.status="Not applicable — no Class IX third language";continue}
-        if(/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX|[LC][2-5])\b/i.test(file.name)&&/Techno|VI\s+to\s+IX/i.test(sourcePath)){item.status="Not applicable — Techno VI/VII";continue}
         const recovered=await findRecoveredMicro(file);
-        if(recovered){Object.assign(item,recovered);continue}
-        const path=String(file.microArchivePath||file.name);
-        if(/(?:^|\/)AP Telugu(?:\/|$)|\bAP CBSE TELUGU\b/i.test(path)&&!/\bTG Telugu\b/i.test(path)){item.status="Not applicable — AP Telugu";continue}
-        if(/\bTechno\b/i.test(file.name)&&/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX)\b/i.test(file.name)){item.status="Not applicable — Techno VI/VII";continue}
+        if(recovered){
+          Object.assign(item,recovered);
+          if(recovered.map?.grades.length>1){
+            const groups=await monthlyPageGroups(file);
+            item.pageInfo=groups.map(g=>{
+              const count=recovered.d.rows.filter(r=>Number(r.grade)===g.grade).length;
+              return pageCaption(g)+" · "+(count?count+" weekly rows":g.grade<8&&/^[VI]/.test(g.code)?"not applicable":"check mapping");
+            });
+          }
+          continue;
+        }
+        if(/\byear\s*plans?\b/i.test(file.name)){item.status="Not applicable — Year Plan in monthly archive";continue}
+        if(/^AP\s+Telugu\s+CBSE/i.test(file.name)||/\bAP CBSE TELUGU\b/i.test(sourcePath)&&!/\bTG Telugu\b/i.test(sourcePath)){item.status="Not applicable — AP Telugu";continue}
         if(/\bSanskrit\b/i.test(file.name)&&!(data.setup.handlingMappings||[]).some(m=>m.activeForSyllabus!==false&&/Sanskrit/i.test(m.subject))){item.status="Not applicable — Sanskrit not mapped";continue}
         if(!/micro[\s_-]*(?:plan|schedule)/i.test(file.name))throw new Error("Not identified as a monthly micro schedule.");
-        const d=await parseMonthlyPeriodTable(file)||await smartParse(file),m=microMappings(d);item.d=d;item.map=m;
+        const groups=await monthlyPageGroups(file);
+        const chunks=groups.length?groups:[null];
+        for(const [index,g] of chunks.entries()){
+          const part=index?{file,approved:false}:item;
+          if(index)microBatch.push(part);
+          if(g)part.pageInfo=[pageCaption(g)];
+          try{
+          if(g&&/^(VI|VII)$/.test(g.code)){part.status="Not applicable — Techno VI/VII";continue}
+          if((g?g.grade===9:/\b(?:L2|C2|IX)\b/i.test(file.name))&&/\bTL\b/i.test(file.name)){part.status="Not applicable — no Class IX third language";continue}
+          if(!g&&/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX|[LC][2-5])\b/i.test(file.name)&&/Techno|VI\s+to\s+IX/i.test(sourcePath)){part.status="Not applicable — Techno VI/VII";continue}
+          let d,m;
+          if(g){
+            const subject=microPathSubject(file),program=g.code[0]==="C"?"C Batch":g.code[0]==="L"?"Lead":"Techno";
+            const rows=groupedPeriods(g,subject);
+            if(!rows.length&&groups.length===1){
+              const parsed=await parseMonthlyPeriodTable(file);
+              if(parsed?.rows?.every(r=>Number(r.grade)===g.grade))rows.push(...parsed.rows);
+            }
+            d={file,rows,captureIncomplete:rows.some(r=>!r.plannedPeriods)||new Set(rows.map(r=>r.startDate)).size!==rows.length,grades:[g.grade],text:g.text,pages:g.last-g.first+1,block:g.code};
+            const mapped=microMappings({...d,file:{name:g.code+" "+program},text:""});
+            m={...mapped,grades:[g.grade]};
+          }else{d=await parseMonthlyPeriodTable(file)||await smartParse(file);m=microMappings(d)}
+          part.d=d;part.map=m;
         const rows=d.rows||[],months=[...new Set(rows.map(r=>String(r.startDate||"").slice(0,7)))];
         const explicitMonth=/nov(?:ember)?/i.test(file.name)?"2026-11":/dec(?:ember)?/i.test(file.name)?"2026-12":"";
-        item.valid=!!(explicitMonth&&months.includes(explicitMonth)&&months.every(x=>["2026-11","2026-12"].includes(x))&&rows.length&&m.sections.length&&m.subjects.length&&m.grades.length===1&&m.programs.length<=1&&!d.captureIncomplete&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name)&&rows.every(r=>Number(r.grade)===m.grades[0]&&m.subjects.includes(canonicalSubject(r.subject))&&/^2026-(11|12)-\d{2}$/.test(r.startDate)&&/^2026-(11|12)-\d{2}$/.test(r.endDate||r.startDate)&&(r.endDate||r.startDate)>=r.startDate&&String(r.topic||"").trim()&&Number.isFinite(r.workingDays)&&Number.isFinite(r.plannedPeriods)));
-        if(item.valid)item.status="Ready";
-        if(!item.valid){const problems=[];if(!explicitMonth||!months.includes(explicitMonth))problems.push("month/date mismatch");if(!rows.length)problems.push("no dated rows");if(!m.sections.length)problems.push("no applicable section");if(!m.subjects.length)problems.push("subject not detected");if(m.grades.length!==1||m.programs.length>1)problems.push("ambiguous grade/orientation");if(d.captureIncomplete)problems.push("incomplete source coverage");if(rows.some(r=>!Number.isFinite(r.plannedPeriods)))problems.push("period counts missing");if(rows.some(r=>!Number.isFinite(r.workingDays)))problems.push("working days missing");item.status="Needs correction — "+(problems.join("; ")||"row or regional validation failed");}
+        part.valid=!!(explicitMonth&&months.includes(explicitMonth)&&months.every(x=>["2026-11","2026-12"].includes(x))&&rows.length&&m.sections.length&&m.subjects.length&&m.grades.length===1&&m.programs.length<=1&&!d.captureIncomplete&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name)&&rows.every(r=>Number(r.grade)===m.grades[0]&&m.subjects.includes(canonicalSubject(r.subject))&&/^2026-(11|12)-\d{2}$/.test(r.startDate)&&/^2026-(11|12)-\d{2}$/.test(r.endDate||r.startDate)&&(r.endDate||r.startDate)>=r.startDate&&String(r.topic||"").trim()&&Number.isFinite(r.workingDays)&&Number.isFinite(r.plannedPeriods)));
+        if(part.valid)part.status="Ready";
+        if(!part.valid){const problems=[];if(!explicitMonth||!months.includes(explicitMonth))problems.push("month/date mismatch");if(!rows.length)problems.push("no dated rows");if(!m.sections.length)problems.push("no applicable section");if(!m.subjects.length)problems.push("subject not detected");if(m.grades.length!==1||m.programs.length>1)problems.push("ambiguous grade/orientation");if(d.captureIncomplete)problems.push("incomplete source coverage");if(rows.some(r=>!Number.isFinite(r.plannedPeriods)))problems.push("period counts missing");if(rows.some(r=>!Number.isFinite(r.workingDays)))problems.push("working days missing");part.status="Needs correction — "+(problems.join("; ")||"row or regional validation failed");}
+          }catch(e){part.error="Needs correction — "+String(e.message||e)}
+        }
       }catch(e){item.error="Needs correction — "+String(e.message||e)}
     }
     microRender();
@@ -256,7 +362,7 @@ async function microPublishApproved(){
     for(const item of microBatch.filter(x=>x.valid&&x.approved&&x.status!=="Published")){
       const d=item.d,m=item.map,progress=document.getElementById("microProgress");progress.textContent="Publishing "+d.file.name;
       try{
-        const storedName=m.subjects.join(" + ")+" — "+d.file.name;
+        const storedName=(d.block?d.block+" · ":"")+m.subjects.join(" + ")+" — "+d.file.name;
         if(data.plans.some(p=>p.fileName===storedName)){item.status="Skipped — same subject and filename already exists";continue}
         const weeks=d.rows.map((r,i)=>({week_no:calendarWeekForDate(r.startDate).weekNo,week_label:dateRangeLabel(r.startDate,r.endDate),start_date:r.startDate,end_date:r.endDate||r.startDate,working_days:r.workingDays,planned_periods:r.plannedPeriods,topic:r.topic,grade:r.grade,subject_id:REMOTE.subjectIdByName.get(canonicalSubject(r.subject))}));
         const subject_ids=m.subjects.map(s=>REMOTE.subjectIdByName.get(s)),section_ids=m.sections.map(s=>REMOTE.sectionIdByName.get(s));
