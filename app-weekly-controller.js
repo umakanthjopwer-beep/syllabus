@@ -31,6 +31,31 @@
     return{matched,topic:topics.join(" | "),workingDays:dayVals.length?Math.min(6,Math.max(...dayVals)):null,plannedPeriods:periodVals.length?Math.max(...periodVals):null,weekNo:weekNo(start)}
   };
 
+  function resolveWeeklyPlan(section,subject,w){
+    const grade=Number(sectionMeta(section)?.grade);
+    const candidates=visiblePlans().filter(p=>p.enabled!==false&&p.assignedSections?.includes(section)&&planHasSubject(p,subject))
+      .map(plan=>({plan,rows:(plan.weeks||[]).filter(r=>(!r.grade||Number(r.grade)===grade)&&same(canonicalSubject(r.subject||plan.subject),subject)&&r.startDate&&overlaps(r.startDate,r.endDate||r.startDate,w.start,w.end)&&clean(r.topic))}))
+      .sort((a,b)=>String(b.plan.uploadedAt||"").localeCompare(String(a.plan.uploadedAt||"")));
+    const monthly=x=>/micro[ _-]*(?:plan|schedule)/i.test(x.plan.fileName||"");
+    const micro=candidates.filter(x=>monthly(x)&&x.rows.length);
+    const annual=candidates.filter(x=>!monthly(x));
+    if(!micro.length)return {...(annual.find(x=>x.rows.length)||annual[0]||{plan:null,rows:[]}),monthly:false};
+    const rows=[],used=new Set();
+    for(const x of micro)for(const r of x.rows){
+      const end=r.endDate||r.startDate;
+      if(rows.some(t=>overlaps(r.startDate,end,t.startDate,t.endDate||t.startDate)))continue;
+      rows.push(r);used.add(x.plan.fileName);
+    }
+    rows.sort((a,b)=>a.startDate.localeCompare(b.startDate));
+    return {plan:micro[0].plan,rows,monthly:true,sources:[...used].join(" + ")};
+  }
+  const originalPlanRows=planRowsFor;
+  planRowsFor=function(section,subject){
+    const start=selectedStart();
+    if(!start)return originalPlanRows(section,subject);
+    const selected=resolveWeeklyPlan(section,subject,weekForStart(start));
+    return selected.plan?{plan:selected.plan,rows:selected.rows}: {plan:null,rows:[]};
+  };
   function selectedStart(){const sel=document.getElementById("wkWeek"),op=sel?.selectedOptions?.[0];return op?.dataset.start||sel?.dataset.weekStart||""}
   function renderWeeks(preferredStart=""){
     const sel=document.getElementById("wkWeek"),weeks=allWeeks();if(!sel)return weeks;
@@ -113,17 +138,17 @@
     const preferred=preserveSelection?selectedStart():currentWeek().start;renderWeeks(preferred||currentWeek().start);const w=selectedCalendarWeek();
     const teacher=document.getElementById("wkTeacher");if(teacher){teacher.value=linkedTeacherName();teacher.readOnly=true;teacher.setAttribute("aria-readonly","true")}
     if(!section||!subject||!w){clearPlanFields();return}
-    let x={plan:null,rows:[]};try{x=planRowsFor(section,subject)||x}catch(e){console.error("Year Plan lookup",e)}
-    // A monthly micro schedule supersedes annual rows only for its exact mapped week.
-    const grade=Number(sectionMeta(section)?.grade||0);
-    const micro=(data.plans||[]).filter(p=>p.enabled!==false&&/micro[ _-]*(?:plan|schedule)/i.test(p.fileName||"")&&p.assignedSections?.includes(section)&&planHasSubject(p,subject)).map(p=>({plan:p,rows:(p.weeks||[]).filter(r=>(r.grade==null||Number(r.grade)===grade)&&same(canonicalSubject(r.subject||p.subject),subject)&&overlaps(r.startDate,r.endDate||r.startDate,w.start,w.end)&&clean(r.topic))})).filter(p=>p.rows.length).sort((a,b)=>String(b.plan.uploadedAt||"").localeCompare(String(a.plan.uploadedAt||"")));
-    if(micro.length)x=micro[0];
-    const agg=aggregateWeek(x.rows||[],w.start,w.end);
+    const x=resolveWeeklyPlan(section,subject,w);
+    const agg=aggregateWeek(x.rows,w.start,w.end);
+    if(x.monthly&&x.rows.length>1){
+      agg.workingDays=Math.min(6,x.rows.reduce((n,r)=>n+Number(r.workingDays||0),0));
+      agg.plannedPeriods=x.rows.reduce((n,r)=>n+Number(r.plannedPeriods||0),0);
+    }
     const start=document.getElementById("wkStart"),end=document.getElementById("wkEnd"),days=document.getElementById("wkDays"),periods=document.getElementById("wkPlannedPeriods"),planned=document.getElementById("wkPlanned");
     if(start)start.value=w.start;if(end)end.value=w.end;if(days)days.value=agg.workingDays??"";if(periods)periods.value=agg.plannedPeriods??"";if(planned)planned.value=agg.topic||"";
     const sel=document.getElementById("wkWeek");if(sel)sel.dataset.weekNo=String(w.weekNo);
     try{if(typeof lockYearPlanField==="function"){lockYearPlanField("wkTeacher");lockYearPlanField("wkDays");lockYearPlanField("wkPlannedPeriods",agg.plannedPeriods==null);lockYearPlanField("wkPlanned")};if(typeof simplifyWeeklyLayout==="function")simplifyWeeklyLayout()}catch(e){}
-    if(x.plan&&agg.topic)setSourceNote(`Auto-filled from ${micro.length?"Monthly Micro Plan":"Year Plan"}: ${x.plan.fileName}${agg.plannedPeriods==null?" · Planned Periods not provided in source file":""}`);
+    if(x.plan&&agg.topic)setSourceNote(`Auto-filled from ${x.monthly?"Monthly Micro Plan":"Year Plan"}: ${x.sources||x.plan.fileName}${agg.plannedPeriods==null?" · Planned Periods not provided in source file":""}`);
     else if(x.plan)setSourceNote(`Published Year Plan found. Checking the original source for ${w.label}…`);
     else setSourceNote("No published Year Plan is mapped to this grade/section and subject.",true);
     try{if(typeof autoLag==="function")autoLag()}catch(e){}
