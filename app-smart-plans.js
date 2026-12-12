@@ -198,9 +198,16 @@ async function findRecoveredMicro(file){
   if(!globalThis.crypto?.subtle)return null;
   const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
   const key=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");
-  const matches=(data.plans||[]).filter(p=>String(p.preview||"").endsWith("SHA256 "+key));
+  // Two source documents were stored before digest indexing.
+  const original=key==="c3ff4c552bbd98671e467c697842baf4ccf0b41fe99af7374aaa7e9a8d2c3a80";
+  const annual=key==="1ec1a0a271b0707058781a39e8c4dedbabe23d19b1b8ebb2870e28e2f8ead470";
+  if(key==="9f3d6ed56022dd4e619c2f68029d56dc9ac18c029e39b50f73130e3ca8ce7851")
+    return {status:"Needs correction — L2 filename conflicts with L5 heading. Use the mapped Year Plan pending confirmation."};
+  const matches=(data.plans||[]).filter(p=>String(p.preview||"").endsWith("SHA256 "+key)||
+    (original&&p.size===file.size&&p.fileName===file.name&&p.subject==="SL Hindi")||
+    (annual&&p.fileName==="CBSE Techno chemistry VIII Year Plans 2026 - 27 TG.pdf"&&p.assignedSections?.includes("8D")));
   if(!matches.length)return null;
-  const rows=matches.flatMap(p=>(p.weeks||[]).map(r=>({...r,subject:r.subject||p.subject})));
+  const rows=matches.flatMap(p=>(p.weeks||[]).filter(r=>!annual||r.startDate?.startsWith("2026-11")).map(r=>({...r,subject:r.subject||p.subject})));
   const subjects=[...new Set(matches.map(p=>p.subject))];
   const sections=[...new Set(matches.flatMap(p=>p.assignedSections||[]))];
   const grades=[...new Set(rows.map(r=>r.grade))];
@@ -218,6 +225,11 @@ async function microStart(files){
       box.textContent="Reading "+microBatch.length+" / "+expanded.length+": "+file.name;
       try{
         if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
+        const sourcePath=String(file.microArchivePath||file.name);
+        if(/\byear\s*plans?\b/i.test(file.name)){item.status="Not applicable — Year Plan in monthly archive";continue}
+        if(/^AP\s+Telugu\s+CBSE/i.test(file.name)){item.status="Not applicable — AP Telugu";continue}
+        if(/\b(?:L2|C2|IX)\b/i.test(file.name)&&/\bTL\b/i.test(file.name)){item.status="Not applicable — no Class IX third language";continue}
+        if(/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX|[LC][2-5])\b/i.test(file.name)&&/Techno|VI\s+to\s+IX/i.test(sourcePath)){item.status="Not applicable — Techno VI/VII";continue}
         const recovered=await findRecoveredMicro(file);
         if(recovered){Object.assign(item,recovered);continue}
         const path=String(file.microArchivePath||file.name);
