@@ -176,6 +176,12 @@ function microRender(){
   box.classList.remove("hidden");
   box.innerHTML='<h3>Monthly Micro Plan review</h3><p>Review extracted dates, subjects and classes. Only explicitly approved, validated files will be published; annual plans remain unchanged.</p><div id="microProgress"></div><div style="max-height:550px;overflow:auto" id="microList"></div><button id="microPublish" class="primary">Publish approved files</button>';
   const list=document.getElementById("microList");
+  const counts={};
+  for(const it of microBatch){
+    const label=it.error?"Needs correction":it.status.split(/ · | — /)[0];
+    counts[label]=(counts[label]||0)+1;
+  }
+  document.getElementById("microProgress").textContent=Object.entries(counts).map(([k,v])=>k+": "+v).join(" · ");
   for(const item of microBatch){
     const el=document.createElement("details");el.style.cssText="padding:10px;border-bottom:1px solid #dce4ef";
     const h=document.createElement("summary");h.textContent=(item.map?.subjects?.join(" / ")||microPathSubject(item.file)||"Unclassified")+" · "+item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
@@ -188,6 +194,20 @@ function microRender(){
   }
   document.getElementById("microPublish").onclick=microPublishApproved;
 }
+async function findRecoveredMicro(file){
+  if(!globalThis.crypto?.subtle)return null;
+  const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+  const key=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");
+  const matches=(data.plans||[]).filter(p=>String(p.preview||"").endsWith("SHA256 "+key));
+  if(!matches.length)return null;
+  const rows=matches.flatMap(p=>(p.weeks||[]).map(r=>({...r,subject:r.subject||p.subject})));
+  const subjects=[...new Set(matches.map(p=>p.subject))];
+  const sections=[...new Set(matches.flatMap(p=>p.assignedSections||[]))];
+  const grades=[...new Set(rows.map(r=>r.grade))];
+  const disabled=matches.some(p=>p.enabled===false);
+  return {d:{file,rows},map:{grades,subjects,sections},valid:false,
+    status:disabled?"Already imported · disabled schedule":rows.length?"Already imported · "+rows.length+" dated rows · "+sections.join(", "):"Needs correction · refresh schedule data"};
+}
 async function microStart(files){
   if(!isAdmin())return;
   const box=document.getElementById("smartReview");box.classList.remove("hidden");box.textContent="Expanding selected files…";setSmartStep(2);
@@ -198,6 +218,8 @@ async function microStart(files){
       box.textContent="Reading "+microBatch.length+" / "+expanded.length+": "+file.name;
       try{
         if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
+        const recovered=await findRecoveredMicro(file);
+        if(recovered){Object.assign(item,recovered);continue}
         const path=String(file.microArchivePath||file.name);
         if(/(?:^|\/)AP Telugu(?:\/|$)|\bAP CBSE TELUGU\b/i.test(path)&&!/\bTG Telugu\b/i.test(path)){item.status="Not applicable — AP Telugu";continue}
         if(/\bTechno\b/i.test(file.name)&&/\b(?:VI|VII)\b/i.test(file.name)&&!/\b(?:VIII|IX)\b/i.test(file.name)){item.status="Not applicable — Techno VI/VII";continue}
@@ -207,8 +229,9 @@ async function microStart(files){
         const rows=d.rows||[],months=[...new Set(rows.map(r=>String(r.startDate||"").slice(0,7)))];
         const explicitMonth=/nov(?:ember)?/i.test(file.name)?"2026-11":/dec(?:ember)?/i.test(file.name)?"2026-12":"";
         item.valid=!!(explicitMonth&&months.includes(explicitMonth)&&months.every(x=>["2026-11","2026-12"].includes(x))&&rows.length&&m.sections.length&&m.subjects.length&&m.grades.length===1&&m.programs.length<=1&&!d.captureIncomplete&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name)&&rows.every(r=>Number(r.grade)===m.grades[0]&&m.subjects.includes(canonicalSubject(r.subject))&&/^2026-(11|12)-\d{2}$/.test(r.startDate)&&/^2026-(11|12)-\d{2}$/.test(r.endDate||r.startDate)&&(r.endDate||r.startDate)>=r.startDate&&String(r.topic||"").trim()&&Number.isFinite(r.workingDays)&&Number.isFinite(r.plannedPeriods)));
-        if(!item.valid){const problems=[];if(!explicitMonth||!months.includes(explicitMonth))problems.push("month/date mismatch");if(!rows.length)problems.push("no dated rows");if(!m.sections.length)problems.push("no applicable section");if(!m.subjects.length)problems.push("subject not detected");if(m.grades.length!==1||m.programs.length>1)problems.push("ambiguous grade/orientation");if(d.captureIncomplete)problems.push("incomplete source coverage");if(rows.some(r=>!Number.isFinite(r.plannedPeriods)))problems.push("period counts missing");if(rows.some(r=>!Number.isFinite(r.workingDays)))problems.push("working days missing");item.status="Blocked — "+(problems.join("; ")||"row or regional validation failed");}
-      }catch(e){item.error=String(e.message||e)}
+        if(item.valid)item.status="Ready";
+        if(!item.valid){const problems=[];if(!explicitMonth||!months.includes(explicitMonth))problems.push("month/date mismatch");if(!rows.length)problems.push("no dated rows");if(!m.sections.length)problems.push("no applicable section");if(!m.subjects.length)problems.push("subject not detected");if(m.grades.length!==1||m.programs.length>1)problems.push("ambiguous grade/orientation");if(d.captureIncomplete)problems.push("incomplete source coverage");if(rows.some(r=>!Number.isFinite(r.plannedPeriods)))problems.push("period counts missing");if(rows.some(r=>!Number.isFinite(r.workingDays)))problems.push("working days missing");item.status="Needs correction — "+(problems.join("; ")||"row or regional validation failed");}
+      }catch(e){item.error="Needs correction — "+String(e.message||e)}
     }
     microRender();
   }catch(e){box.textContent=String(e.message||e)}
@@ -236,7 +259,7 @@ async function microPublishApproved(){
 }
 async function smartFileSelected(e){
   const selected=Array.from(e.target.files||[]);
-  if(selected.length>1||selected.some(f=>/\.zip$/i.test(f.name))){e.target.value="";return microStart(selected)}
+  if(selected.length>1||selected.some(f=>/\.zip$/i.test(f.name)||/micro[\s_-]*(?:plan|schedule)/i.test(f.name))){e.target.value="";return microStart(selected)}
 
   const file=e.target.files[0];if(!file)return;const box=document.getElementById("smartReview");box.classList.remove("hidden");box.innerHTML='<div class="bulk-message">Reading file contents and matching the school handling map…</div>';setSmartStep(2);
   try{smartDraft=await smartParse(file);renderSmartReview()}catch(err){box.innerHTML=`<div class="login-error">Could not read this file: ${esc(err.message||err)}</div>`}
