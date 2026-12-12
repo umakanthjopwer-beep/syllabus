@@ -104,10 +104,59 @@ async function expandMicroFiles(files){
       if(out.length>=300)throw new Error("Maximum 300 PDFs per batch.");
       const estimated=entry._data?.uncompressedSize;
       if(!Number.isFinite(estimated)||estimated>20*1024*1024||total+estimated>150*1024*1024)throw new Error("Archive expanded-size limit exceeded.");
-      const blob=await entry.async("blob");total+=blob.size;out.push(new File([blob],entry.name.split("/").pop(),{type:"application/pdf"}));
+      const blob=await entry.async("blob");total+=blob.size;const pdf=new File([blob],entry.name.split("/").pop(),{type:"application/pdf"});Object.defineProperty(pdf,"microArchivePath",{value:entry.name});out.push(pdf);
     }
   }
   return out;
+}
+// Monthly PDFs use merged week cells and numbered period rows, not annual-plan date columns.
+function microPathSubject(file){
+  const p=String(file.microArchivePath||file.name);
+  if(/(?:^|\/)Chemistry(?:\/|$)|\bChemistry\b/i.test(p))return "Chemistry";
+  if(/(?:^|\/)Physics(?:\/|$)|\bPhysics\b/i.test(p))return "Physics";
+  if(/(?:^|\/)Biology(?:\/|$)|\bBiology\b/i.test(p))return "Biology";
+  if(/(?:^|\/)Social(?:\/|$)|\bSocial\b/i.test(p))return "Social";
+  if(/(?:^|\/)English(?:\/|$)|\bEnglish\b/i.test(p))return "English";
+  if(/(?:^|\/)Hindi(?:\/|$)|\bHindi\b/i.test(p))return /\bTL\b|third.language/i.test(p)?"TL Hindi":"SL Hindi";
+  if(/\bTelugu\b/i.test(p)&&/\b(?:TG|Telangana)\b/i.test(p)&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name))return /\bTL\b|third.language/i.test(p)?"TL Telugu":/\bSL\b|second.language/i.test(p)?"SL Telugu":"";
+  return "";
+}
+async function parseMonthlyPeriodTable(file){
+  const subject=microPathSubject(file);if(!subject)return null;
+  const title=file.name,code=title.match(/\b[CL]\s*([2-5])\b/i),roman=title.match(/\b(?:Class(?:es)?\s+)?(VIII|VII|VI|IX)\b/i);
+  const grade=code?11-Number(code[1]):roman?romanGrade(roman[1]):null;if(!grade)return null;
+  const lib=await loadPdfJs(),pdf=await lib.getDocument({data:await file.arrayBuffer()}).promise;
+  const groups=[],allText=[];let current=null,previous=null,uncertain=false;
+  const clean=s=>String(s||"").replace(/\s+/g," ").trim();
+  const date=s=>{const m=s.match(/^(\d{1,2})[.\/-](\d{1,2})[.\/-](2026)$/);return m?m[3]+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0"):""};
+  for(let pn=1;pn<=pdf.numPages;pn++){
+    const pg=await pdf.getPage(pn),tc=await pg.getTextContent(),items=tc.items.map(t=>({s:clean(t.str),x:t.transform[4],y:t.transform[5],w:t.width||0})).filter(t=>t.s);
+    allText.push(items.map(t=>t.s).join(" "));
+    const head=items.find(t=>/^PERIOD$/i.test(t.s)),topic=items.find(t=>/^TOPIC$/i.test(t.s)),work=items.find(t=>/^WORKING$/i.test(t.s));
+    if(head&&topic&&work)previous={left:(work.x+head.x)/2,right:(head.x+topic.x)/2,top:Math.min(head.y,topic.y,work.y)};
+    if(!previous){uncertain=true;continue}
+    const l=previous,top=head&&topic&&work?l.top-20:Infinity;
+    const dates=items.filter(t=>t.x<l.left&&t.y<top&&date(t.s)).sort((a,b)=>b.y-a.y);
+    const days=items.filter(t=>t.x<l.left&&t.y<top&&/\d+\s*DAYS/i.test(t.s)).sort((a,b)=>b.y-a.y);
+    const anchors=items.filter(t=>t.x>=l.left&&t.x<l.right&&t.y<top&&/^Period\s*[-–:]?\s*\d+$/i.test(t.s)).sort((a,b)=>b.y-a.y);
+    if(!anchors.length){uncertain=true;continue}
+    const starts=anchors.filter(t=>Number(t.s.match(/\d+/)[0])===1);
+    if(dates.length!==starts.length*2||days.length!==starts.length){uncertain=true;continue}
+    for(let k=0;k<starts.length;k++){
+      const start=starts[k],end=starts[k+1],a=anchors.filter(t=>t.y<=start.y&&(!end||t.y>end.y)),n=Number(days[k].s.match(/\d+/)[0]);
+      if(a.some((t,i)=>Number(t.s.match(/\d+/)[0])!==i+1)){uncertain=true;continue}
+      const texts=[];
+      for(let i=0;i<a.length;i++){
+        const hi=i===0?(anchors.indexOf(a[i])>0?(anchors[anchors.indexOf(a[i])-1].y+a[i].y)/2:top):(a[i-1].y+a[i].y)/2;
+        const next=anchors[anchors.indexOf(a[i])+1],lo=next?(next.y+a[i].y)/2:-Infinity;
+        const ts=items.filter(t=>t.x>=l.right&&t.y<=hi&&t.y>lo).sort((a,b)=>Math.abs(a.y-b.y)<2?a.x-b.x:b.y-a.y).map(t=>t.s).join(" ");
+        if(!ts){uncertain=true;break}texts.push("Period "+(i+1)+": "+ts);
+      }
+      if(texts.length===a.length)groups.push({grade,subject,startDate:date(dates[k*2].s),endDate:date(dates[k*2+1].s),workingDays:n,plannedPeriods:a.length,topic:texts.join(" | ")});
+    }
+  }
+  if(uncertain||!groups.length)return null;
+  return {file,pages:pdf.numPages,text:allText.join("\n"),grades:[grade],subjects:[subject],rows:groups,captureIncomplete:false};
 }
 function microMappings(d){
   const name=d.file.name,head=String(d.text||"").slice(0,1600),label=name+" "+head;
@@ -147,11 +196,11 @@ async function microStart(files){
       try{
         if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
         if(!/micro[\s_-]*(?:plan|schedule)/i.test(file.name))throw new Error("Not identified as a monthly micro schedule.");
-        const d=await smartParse(file),m=microMappings(d);item.d=d;item.map=m;
+        const d=await parseMonthlyPeriodTable(file)||await smartParse(file),m=microMappings(d);item.d=d;item.map=m;
         const rows=d.rows||[],months=[...new Set(rows.map(r=>String(r.startDate||"").slice(0,7)))];
         const explicitMonth=/nov(?:ember)?/i.test(file.name)?"2026-11":/dec(?:ember)?/i.test(file.name)?"2026-12":"";
         item.valid=!!(explicitMonth&&months.includes(explicitMonth)&&months.every(x=>["2026-11","2026-12"].includes(x))&&rows.length&&m.sections.length&&m.subjects.length&&m.grades.length===1&&m.programs.length<=1&&!d.captureIncomplete&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name)&&rows.every(r=>Number(r.grade)===m.grades[0]&&m.subjects.includes(canonicalSubject(r.subject))&&/^2026-(11|12)-\d{2}$/.test(r.startDate)&&/^2026-(11|12)-\d{2}$/.test(r.endDate||r.startDate)&&(r.endDate||r.startDate)>=r.startDate&&String(r.topic||"").trim()&&Number.isFinite(r.workingDays)&&Number.isFinite(r.plannedPeriods)));
-        if(!item.valid)item.status="Blocked — incomplete or ambiguous extraction; use individual review";
+        if(!item.valid){const problems=[];if(!explicitMonth||!months.includes(explicitMonth))problems.push("month/date mismatch");if(!rows.length)problems.push("no dated rows");if(!m.sections.length)problems.push("no applicable section");if(!m.subjects.length)problems.push("subject not detected");if(m.grades.length!==1||m.programs.length>1)problems.push("ambiguous grade/orientation");if(d.captureIncomplete)problems.push("incomplete source coverage");if(rows.some(r=>!Number.isFinite(r.plannedPeriods)))problems.push("period counts missing");if(rows.some(r=>!Number.isFinite(r.workingDays)))problems.push("working days missing");item.status="Blocked — "+(problems.join("; ")||"row or regional validation failed");}
       }catch(e){item.error=String(e.message||e)}
     }
     microRender();
