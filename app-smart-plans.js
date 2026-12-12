@@ -413,9 +413,13 @@ renderPlans=function(){
   if(typeof monthlySourceLinks==="function"){
     Array.from(target.querySelectorAll("article.plan-card")).forEach((card,index)=>{
       const p=rows[index];
-      if(!p||p.enabled===false||p.storagePath||!isMonthlySource(p)||!p.assignedSections?.length)return;
+      if(!p||p.enabled===false||!isMonthlySource(p)||!p.assignedSections?.length)return;
       const host=card.querySelector(".plan-actions");
-      if(host)monthlySourceLinks(host,p.assignedSections[0],p.subject,null,p.id);
+      if(host){
+        const original=host.querySelector('button[onclick^="viewPlan("]');
+        monthlySourceLinks(host,p.assignedSections[0],p.subject,null,p.id);
+        if(host.querySelector('div button'))original?.remove();
+      }
     });
   }
 };
