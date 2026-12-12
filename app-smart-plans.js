@@ -122,7 +122,7 @@ function microPathSubject(file){
   return "";
 }
 async function parseMonthlyPeriodTable(file){
-  const subject=microPathSubject(file);if(!subject)return null;
+  let subject=microPathSubject(file);
   const title=file.name,code=title.match(/\b[CL]\s*([2-5])\b/i),roman=title.match(/\b(?:Class(?:es)?\s+)?(VIII|VII|VI|IX)\b/i);
   const grade=code?11-Number(code[1]):roman?romanGrade(roman[1]):null;if(!grade)return null;
   const lib=await loadPdfJs(),pdf=await lib.getDocument({data:await file.arrayBuffer()}).promise;
@@ -131,9 +131,11 @@ async function parseMonthlyPeriodTable(file){
   const date=s=>{const m=s.match(/^(\d{1,2})[.\/-](\d{1,2})[.\/-](2026)$/);return m?m[3]+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0"):""};
   for(let pn=1;pn<=pdf.numPages;pn++){
     const pg=await pdf.getPage(pn),tc=await pg.getTextContent(),items=tc.items.map(t=>({s:clean(t.str),x:t.transform[4],y:t.transform[5],w:t.width||0})).filter(t=>t.s);
-    allText.push(items.map(t=>t.s).join(" "));
+    const pageText=items.map(t=>t.s).join(" ");allText.push(pageText);
+    if(!subject&&/Hindi/i.test(file.microArchivePath||"")&&/मल्हार|क्षितिज|स्पर्श|कृतिका|संचयन/.test(pageText))subject="SL Hindi";
+    if(!subject&&/TG Telugu/i.test(file.microArchivePath||"")&&/SL\s*[-–]?\s*Telugu/i.test(pageText))subject="SL Telugu";
     const head=items.find(t=>/^PERIOD$/i.test(t.s)),topic=items.find(t=>/^TOPIC$/i.test(t.s)),work=items.find(t=>/^WORKING$/i.test(t.s));
-    if(head&&topic&&work)previous={left:(work.x+head.x)/2,right:(head.x+topic.x)/2,top:Math.min(head.y,topic.y,work.y)};
+    if(head&&topic&&work){const h=head.x+head.w/2;previous={left:h-35,right:h+30,top:Math.min(head.y,topic.y,work.y)};}
     if(!previous){uncertain=true;continue}
     const l=previous,top=head&&topic&&work?l.top-20:Infinity;
     const dates=items.filter(t=>t.x<l.left&&t.y<top&&date(t.s)).sort((a,b)=>b.y-a.y);
@@ -155,12 +157,12 @@ async function parseMonthlyPeriodTable(file){
       if(texts.length===a.length)groups.push({grade,subject,startDate:date(dates[k*2].s),endDate:date(dates[k*2+1].s),workingDays:n,plannedPeriods:a.length,topic:texts.join(" | ")});
     }
   }
-  if(uncertain||!groups.length)return null;
+  if(uncertain||!groups.length||!subject)return null;
   return {file,pages:pdf.numPages,text:allText.join("\n"),grades:[grade],subjects:[subject],rows:groups,captureIncomplete:false};
 }
 function microMappings(d){
   const name=d.file.name,head=String(d.text||"").slice(0,1600),label=name+" "+head,path=String(d.file.microArchivePath||name);
-  const codes=[...new Set([...label.matchAll(/\b([CL])\s*([2-5])\b/gi)].map(m=>m[1].toUpperCase()+m[2]))];
+  const codes=[...new Set([...name.matchAll(/\b([CL])\s*([2-5])\b/gi)].map(m=>m[1].toUpperCase()+m[2]))];
   const programs=[...new Set([...(/\bC\s*[- ]?Batch\b/i.test(label)||codes.some(c=>c[0]==="C")?["C Batch"]:[]),...(/\bLead\b/i.test(label)||codes.some(c=>c[0]==="L")?["Lead"]:[]),...(/\bTechno\b/i.test(label)?["Techno"]:[])])];
   if(!programs.length&&/\bLEAD\b/i.test(path))programs.push("Lead");
   const codeGrades=codes.map(c=>11-Number(c[1]));
