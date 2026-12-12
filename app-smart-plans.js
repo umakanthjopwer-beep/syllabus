@@ -35,9 +35,9 @@ function injectSmartYearPlans(){
   sec.innerHTML=`
   <div class="page-head"><div><div class="eyebrow blue-text">YEAR PLANS</div><h2>Smart Year Plan import</h2><p>Upload the file once. Class, subject, orientation, sections and handling teachers are detected from the plan and existing school mapping.</p></div></div>
   <div class="panel" id="smartImportPanel">
-    <div class="panel-head"><div><div class="eyebrow">NEW IMPORT</div><h3>Year-plan file</h3></div><span class="soft-badge">PDF · XLSX · XLS · CSV</span></div>
+    <div class="panel-head"><div><div class="eyebrow">NEW IMPORT</div><h3>Year-plan file</h3></div><span class="soft-badge">PDF · XLSX · XLS · CSV · ZIP</span></div>
     <div class="smart-steps"><div class="smart-step active" id="sp1"><b>1</b>Upload</div><div class="smart-step" id="sp2"><b>2</b>Review</div><div class="smart-step" id="sp3"><b>3</b>Assign</div><div class="smart-step" id="sp4"><b>4</b>Publish</div></div>
-    <div id="smartChooser"><label class="restore-box"><span><b>Choose Year Plan</b><br><small class="small-muted">No class, subject or teacher entry is required before upload.</small></span><input id="smartPlanFile" type="file" accept=".pdf,.xlsx,.xls,.csv"></label></div>
+    <div id="smartChooser"><label class="restore-box"><span><b>Choose Year Plan or Monthly Micro Plans</b><br><small class="small-muted">No class, subject or teacher entry is required before upload.</small></span><input id="smartPlanFile" type="file" accept=".pdf,.xlsx,.xls,.csv,.zip" multiple></label></div>
     <div id="smartReview" class="hidden"></div>
   </div>
   <div class="panel"><div class="panel-head"><div><div class="eyebrow">PUBLISHED PLANS</div><h3>Year-plan assignments</h3></div><input id="planSearch" class="search-input" placeholder="Search file, class, subject or section"></div><div id="planCards" class="plan-list"></div></div>`;
@@ -82,7 +82,105 @@ function smartDetection(file,text,pages,rows){
   const orientations=[...new Set(sections.map(s=>sectionMeta(s).program).filter(Boolean))];const dateTokens=[...text.matchAll(/\b\d{1,2}[.\-]\d{1,2}[.\-]20\d{2}\b/g)].length;
   return{file,pages,text,grades,subjects,sections,orientations,rows,dateTokens}
 }
+// Bulk imports retain original files, require human review of extracted mappings,
+ // and publish only approved rows through the existing authenticated save API.
+let microBatch=[];
+let microZipLoader;
+async function loadMicroZip(){
+  if(window.JSZip)return window.JSZip;
+  if(!microZipLoader)microZipLoader=new Promise((resolve,reject)=>{
+    const tag=document.createElement("script");tag.src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";tag.onload=()=>window.JSZip?resolve(window.JSZip):reject(new Error("ZIP library unavailable"));tag.onerror=()=>reject(new Error("Could not load ZIP reader"));document.head.appendChild(tag);
+  }).catch(e=>{microZipLoader=null;throw e});
+  return microZipLoader;
+}
+async function expandMicroFiles(files){
+  const out=[];let total=0;
+  for(const f of files){
+    if(!/\.zip$/i.test(f.name)){out.push(f);continue}
+    if(f.size>80*1024*1024)throw new Error("ZIP exceeds 80 MB; split the archive.");
+    const Z=await loadMicroZip(),z=await Z.loadAsync(await f.arrayBuffer());
+    for(const entry of Object.values(z.files)){
+      if(entry.dir||/(^|\/)(__MACOSX|\.)/.test(entry.name)||!/\.pdf$/i.test(entry.name))continue;
+      if(out.length>=300)throw new Error("Maximum 300 PDFs per batch.");
+      const estimated=entry._data?.uncompressedSize;
+      if(!Number.isFinite(estimated)||estimated>20*1024*1024||total+estimated>150*1024*1024)throw new Error("Archive expanded-size limit exceeded.");
+      const blob=await entry.async("blob");total+=blob.size;out.push(new File([blob],entry.name.split("/").pop(),{type:"application/pdf"}));
+    }
+  }
+  return out;
+}
+function microMappings(d){
+  const name=d.file.name,head=String(d.text||"").slice(0,1600),label=name+" "+head;
+  const codes=[...new Set([...label.matchAll(/\b([CL])\s*([2-5])\b/gi)].map(m=>m[1].toUpperCase()+m[2]))];
+  const programs=[...new Set([...(/\bC\s*[- ]?Batch\b/i.test(label)||codes.some(c=>c[0]==="C")?["C Batch"]:[]),...(/\bLead\b/i.test(label)||codes.some(c=>c[0]==="L")?["Lead"]:[]),...(/\bTechno\b/i.test(label)?["Techno"]:[])])];
+  const codeGrades=codes.map(c=>11-Number(c[1]));
+  const grades=[...new Set([...codeGrades,...(d.grades||[])])];
+  const subjects=[...new Set((d.rows||[]).map(r=>canonicalSubject(r.subject||"")).filter(s=>REMOTE.subjectIdByName.has(s)))];
+  const pairs=(data.setup.handlingMappings||[]).filter(m=>m.activeForSyllabus!==false&&grades.includes(Number(sectionMeta(m.section).grade))&&subjects.includes(canonicalSubject(m.subject))&&(!programs.length||programs.includes(sectionMeta(m.section).program)));
+  return {grades,subjects,sections:[...new Set(pairs.map(m=>m.section))],programs,codes};
+}
+function microRender(){
+  const box=document.getElementById("smartReview");if(!box)return;
+  box.classList.remove("hidden");
+  box.innerHTML='<h3>Monthly Micro Plan review</h3><p>Review extracted dates, subjects and classes. Only explicitly approved, validated files will be published; annual plans remain unchanged.</p><div id="microProgress"></div><div style="max-height:550px;overflow:auto" id="microList"></div><button id="microPublish" class="primary">Publish approved files</button>';
+  const list=document.getElementById("microList");
+  for(const item of microBatch){
+    const el=document.createElement("details");el.style.cssText="padding:10px;border-bottom:1px solid #dce4ef";
+    const h=document.createElement("summary");h.textContent=item.file.name+" — "+(item.error||item.status||"Review required");el.append(h);
+    if(item.d&&!item.error){
+      const m=item.map,p=document.createElement("p");p.textContent="Classes: "+m.grades.join(", ")+" | Subjects: "+m.subjects.join(", ")+" | Sections: "+m.sections.join(", ")+" | Rows: "+item.d.rows.length;el.append(p);
+      const preview=document.createElement("pre");preview.style.cssText="white-space:pre-wrap;font:inherit;max-height:300px;overflow:auto";preview.textContent=item.d.rows.map(r=>[r.startDate,r.endDate,r.grade,r.subject,r.workingDays??"days not stated",r.plannedPeriods??"periods not stated",r.topic].join(" | ")).join("\n");el.append(preview);
+      const l=document.createElement("label"),check=document.createElement("input");check.type="checkbox";check.checked=!!item.approved;check.disabled=!item.valid||item.status==="Published";check.onchange=()=>item.approved=check.checked;l.append(check,document.createTextNode(" I verified these dates, topics and section mappings"));el.append(l);
+    }
+    list.append(el);
+  }
+  document.getElementById("microPublish").onclick=microPublishApproved;
+}
+async function microStart(files){
+  if(!isAdmin())return;
+  const box=document.getElementById("smartReview");box.classList.remove("hidden");box.textContent="Expanding selected files…";setSmartStep(2);
+  try{
+    const expanded=await expandMicroFiles(files);microBatch=[];
+    for(const file of expanded){
+      const item={file,status:"Review required",approved:false};microBatch.push(item);
+      box.textContent="Reading "+microBatch.length+" / "+expanded.length+": "+file.name;
+      try{
+        if(!/\.pdf$/i.test(file.name))throw new Error("Bulk monthly import accepts PDFs only.");
+        if(!/micro[\s_-]*(?:plan|schedule)/i.test(file.name))throw new Error("Not identified as a monthly micro schedule.");
+        const d=await smartParse(file),m=microMappings(d);item.d=d;item.map=m;
+        const rows=d.rows||[],months=[...new Set(rows.map(r=>String(r.startDate||"").slice(0,7)))];
+        const explicitMonth=/nov(?:ember)?/i.test(file.name)?"2026-11":/dec(?:ember)?/i.test(file.name)?"2026-12":"";
+        item.valid=!!(explicitMonth&&months.includes(explicitMonth)&&months.every(x=>["2026-11","2026-12"].includes(x))&&rows.length&&m.sections.length&&m.subjects.length&&m.grades.length===1&&m.programs.length<=1&&!d.captureIncomplete&&!/\b(?:AP|Andhra Pradesh)\s*(?:CBSE\s*)?(?:SL|TL)\s*Telugu/i.test(file.name)&&rows.every(r=>Number(r.grade)===m.grades[0]&&m.subjects.includes(canonicalSubject(r.subject))&&/^2026-(11|12)-\d{2}$/.test(r.startDate)&&/^2026-(11|12)-\d{2}$/.test(r.endDate||r.startDate)&&(r.endDate||r.startDate)>=r.startDate&&String(r.topic||"").trim()&&Number.isFinite(r.workingDays)&&Number.isFinite(r.plannedPeriods)));
+        if(!item.valid)item.status="Blocked — incomplete or ambiguous extraction; use individual review";
+      }catch(e){item.error=String(e.message||e)}
+    }
+    microRender();
+  }catch(e){box.textContent=String(e.message||e)}
+}
+async function microPublishApproved(){
+  if(!isAdmin())return;
+  const btn=document.getElementById("microPublish");btn.disabled=true;
+  try{
+    await reloadRemote();
+    for(const item of microBatch.filter(x=>x.valid&&x.approved&&x.status!=="Published")){
+      const d=item.d,m=item.map,progress=document.getElementById("microProgress");progress.textContent="Publishing "+d.file.name;
+      try{
+        if(data.plans.some(p=>p.fileName===d.file.name)){item.status="Skipped — same filename already exists";continue}
+        const weeks=d.rows.map((r,i)=>({week_no:calendarWeekForDate(r.startDate).weekNo,week_label:dateRangeLabel(r.startDate,r.endDate),start_date:r.startDate,end_date:r.endDate||r.startDate,working_days:r.workingDays,planned_periods:r.plannedPeriods,topic:r.topic,grade:r.grade,subject_id:REMOTE.subjectIdByName.get(canonicalSubject(r.subject))}));
+        const subject_ids=m.subjects.map(s=>REMOTE.subjectIdByName.get(s)),section_ids=m.sections.map(s=>REMOTE.sectionIdByName.get(s));
+        if([...subject_ids,...section_ids].some(x=>!x))throw Error("Mapping no longer exists");
+        await smartApi({action:"save",file_name:d.file.name,file_type:"application/pdf",file_size:d.file.size,file_base64:await fileToBase64(d.file),department:[...new Set(m.subjects.map(departmentForSubject))].join(" / "),subject_ids,section_ids,weeks,parse_status:"parsed",parse_message:"Monthly Micro Plan: reviewed batch import"});
+        await reloadRemote();
+        if(!data.plans.some(p=>p.fileName===d.file.name&&p.storagePath&&(p.weeks||[]).length>=weeks.length))throw Error("Save not verified; inspect published plans before retry");
+        item.status="Published";item.approved=false;
+      }catch(e){item.status="Check save: "+String(e.message||e);item.approved=false}
+    }
+  }catch(e){alert(String(e.message||e))}finally{renderAll();microRender()}
+}
 async function smartFileSelected(e){
+  const selected=Array.from(e.target.files||[]);
+  if(selected.length>1||selected.some(f=>/\.zip$/i.test(f.name))){e.target.value="";return microStart(selected)}
+
   const file=e.target.files[0];if(!file)return;const box=document.getElementById("smartReview");box.classList.remove("hidden");box.innerHTML='<div class="bulk-message">Reading file contents and matching the school handling map…</div>';setSmartStep(2);
   try{smartDraft=await smartParse(file);renderSmartReview()}catch(err){box.innerHTML=`<div class="login-error">Could not read this file: ${esc(err.message||err)}</div>`}
 }
