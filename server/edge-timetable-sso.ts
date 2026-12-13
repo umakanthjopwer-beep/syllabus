@@ -40,6 +40,8 @@ Deno.serve(async (request) => {
     if (!valid(grant.subject) || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now())
       return result({error:"Invalid timetable sign-in."},401);
 
+    const directUserId = typeof grant.trackerUserId === "string" ? grant.trackerUserId : null;
+    if (directUserId && linking) return result({error:"This teacher account already uses Syllabus Tracker sign-in."},409);
     const {data:link,error:lookupError} = await db.from("timetable_account_links").select("tracker_user_id")
       .eq("timetable_subject",grant.subject).maybeSingle();
     if (lookupError) throw lookupError;
@@ -55,10 +57,10 @@ Deno.serve(async (request) => {
       }
       return result({linked:true});
     }
-    if (!link) return result({needsLink:true});
+    if (!directUserId && !link) return result({needsLink:true});
 
     const {data:user,error:userError} = await db.from("app_users").select("id")
-      .eq("id",link.tracker_user_id).eq("branch_id",branchId).eq("access_enabled",true)
+      .eq("id",directUserId ?? link!.tracker_user_id).eq("branch_id",branchId).eq("access_enabled",true)
       .eq("must_change_password",false).maybeSingle();
     if (userError) throw userError;
     if (!user) return result({error:"The linked Syllabus Tracker account is unavailable. Check with the school administrator."},403);
